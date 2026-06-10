@@ -1,7 +1,7 @@
 #ifndef IVF_QUANTIZER_CUH
 #define IVF_QUANTIZER_CUH
 
-#include "pch.h"
+#include "utils/pch.h"
 #include <cstddef>
 
 namespace ivf {
@@ -15,15 +15,15 @@ enum class QuantizeType {
 
 struct QuantizerConfig {
     QuantizeType type = QuantizeType::NONE;
-    int n_subspace = 0;   // PQ
-    int n_codes = 0;      // PQ
-    // linear:  per-tensor scale (fp16 )
+    int n_subspace = 0;   // PQ 子空间数
+    int n_codes = 0;      // PQ 每子空间码本大小
+    // linear: 可选 per-tensor scale (fp16 时可用)
     float scale = 1.0f;
     float zero_point = 0.0f;
 };
 
 /**
- * GPU device train -> encode -> decode
+ * 量化器抽象（GPU）：入参为 device 指针，train -> encode -> decode。
  */
 class QuantizerInterface {
 public:
@@ -35,7 +35,7 @@ public:
 };
 
 /**
- * CPU host
+ * 量化器抽象（CPU）：入参为 host 指针，先量化再上传时用。
  */
 class QuantizerInterfaceCPU {
 public:

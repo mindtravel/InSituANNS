@@ -7,7 +7,7 @@
 namespace ivf {
 
 /**
- *  fp16 GPUfp32 -> fp16device  GPU
+ * 线性 fp16 量化（GPU）：fp32 -> fp16，device 指针，用于管线内或数据已在 GPU 时。
  */
 class LinearQuantizerFP16GPU : public QuantizerInterface {
 public:
@@ -26,7 +26,7 @@ private:
 };
 
 /**
- *  fp16 CPUfp32 -> fp16host
+ * 线性 fp16 量化（CPU）：fp32 -> fp16，host 指针，先量化再上传可减传输。
  */
 class LinearQuantizerFP16CPU : public QuantizerInterfaceCPU {
 public:
@@ -43,6 +43,9 @@ private:
     float scale_;
     float zero_point_;
 };
+
+/** Host 侧：将一段 fp16 数据转为 fp32（按需上传时 block 从 h_fp16 转 fp32 再上传用） */
+void decode_fp16_block_to_fp32_host(const void* h_fp16, float* h_fp32, size_t n);
 
 } // namespace ivf
 

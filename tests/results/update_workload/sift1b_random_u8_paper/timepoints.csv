@@ -1,0 +1,5 @@
+timepoint_index,timepoint,active_insert_n,active_delete_n
+0,0,0,0
+1,1,10000000,10000000
+2,2,50000000,50000000
+3,3,100000000,100000000

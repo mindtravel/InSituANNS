@@ -1,34 +1,34 @@
 /**
  * cuda_wrapper.cu
  */
-#include "pch.h"
+#include "utils/pch.h"
 #include "cuda_wrapper.h"
 
 #include <cuda_runtime.h>
 
 /**
- * Ccuda
+ * 包装C语言调用cuda函数的接口
  **/
 extern "C" {
     /*
-    * CUDA
+    * 检查CUDA是否可用
     */
     bool cuda_is_available() {
         int device_count;
         cudaError_t err = cudaGetDeviceCount(&device_count);
         if (err != cudaSuccess) {
-            printf("DEBUG: cudaGetDeviceCount : %s\n", cudaGetErrorString(err));
+            printf("DEBUG: cudaGetDeviceCount 失败: %s\n", cudaGetErrorString(err));
             return false;
         }
         if (device_count <= 0) {
-            printf("DEBUG:  CUDA \n");
+            printf("DEBUG: 没有检测到 CUDA 设备\n");
             return false;
         }
         return true;
     }
 
     /**
-     *  Pinned Memory
+     * 包装 Pinned Memory 分配
      */
     void* cuda_alloc_pinned(size_t size)
     {
@@ -44,7 +44,7 @@ extern "C" {
     }
 
     /**
-     *  Pinned Memory
+     * 包装 Pinned Memory 释放
      */
     void cuda_free_pinned(void* ptr)
     {
@@ -56,7 +56,7 @@ extern "C" {
     }
 
     /**
-     *  GPU
+     * 包装 GPU 内存分配
      */
     void** cuda_malloc(void** d_ptr, size_t size)
     {
@@ -76,7 +76,7 @@ extern "C" {
     }
 
     /**
-     *  Host to Device
+     * 包装 Host to Device 内存复制
      */
     void cuda_memcpy_h2d(void* d_dst, const void* h_src, size_t size)
     {
@@ -87,7 +87,7 @@ extern "C" {
     }
 
     /**
-     *  Device to Host
+     * 包装 Device to Host 内存复制
      */
     void cuda_memcpy_d2h(void* h_dst, const void* d_src, size_t size)
     {
@@ -99,7 +99,7 @@ extern "C" {
     }
 
     /**
-     *  Host to Device
+     * 包装 Host to Device 异步内存复制
      */
     void cuda_memcpy_async_h2d(void* d_dst, const void* h_src, size_t size)
     {
@@ -110,7 +110,7 @@ extern "C" {
     }
 
     /**
-     *  Device to Host
+     * 包装 Device to Host 异步内存复制
      */
     void cuda_memcpy_async_d2h(void* h_dst, const void* d_src, size_t size)
     {
@@ -121,7 +121,7 @@ extern "C" {
     }
 
     /* ========================================================================= */
-    /*                              Pipeline                              */
+    /*                              Pipeline 管理函数                             */
     /* ========================================================================= */
 
     void cuda_pipeline_init(GpuPipelineContext* ctx, int dim, size_t total_vectors,
@@ -135,32 +135,32 @@ extern "C" {
         ctx->active_buf_idx = 0;
         ctx->d_vectors_base = d_vec_ptr;
 
-        /*  */
+        /* 初始化双缓冲资源 */
         for (int i = 0; i < 2; i++) {
             size_t bytes = ctx->chunk_capacity * dim * sizeof(float);
 
-            /* 1.  Pinned Memory */
+            /* 1. 分配 Pinned Memory */
             cudaError_t err = cudaHostAlloc((void**)&ctx->h_vec_buffers[i], bytes, cudaHostAllocWriteCombined);
             if (err != cudaSuccess) {
                 printf("CUDA Pipeline Init: Alloc failed for buf %d: %s\n", i, cudaGetErrorString(err));
-                ctx->h_vec_buffers[i] = NULL; /*  */
+                ctx->h_vec_buffers[i] = NULL; /* 标记失败 */
             }
 
             ctx->current_counts[i] = 0;
 
-            /* 2.  CUDA Events () */
+            /* 2. 创建 CUDA Events (禁用计时以提高性能) */
             cudaEvent_t evt;
             cudaEventCreateWithFlags(&evt, cudaEventDisableTiming);
             ctx->events[i] = (void*)evt;
 
-            /* 3.  Event Wait  */
+            /* 3. 预先记录 Event，防止第一次 Wait 时卡住或报错 */
             cudaEventRecord(evt, 0);
         }
     }
 
     /*
-     *  flush
-     *  cuda_pipeline_flush_vectors_only
+     * 通用 flush 函数（兼容旧接口）
+     * 目前与 cuda_pipeline_flush_vectors_only 功能相同
      */
     void cuda_pipeline_flush(GpuPipelineContext* ctx)
     {
@@ -168,11 +168,11 @@ extern "C" {
     }
 
     /*
-     *
-     * 1.  Buffer
-     * 2.  Buffer
-     * 3.  Buffer
-     * 4.  Buffer  GPU CPU
+     * 双缓冲核心逻辑：
+     * 1. 发起当前 Buffer 的异步传输
+     * 2. 记录当前 Buffer 的完成事件
+     * 3. 切换到下一个 Buffer
+     * 4. 等待下一个 Buffer 的事件（确保 GPU 已经用完了它，CPU 才能覆盖）
      */
     void cuda_pipeline_flush_vectors_only(GpuPipelineContext* ctx)
     {
@@ -180,32 +180,32 @@ extern "C" {
 
         int idx = ctx->active_buf_idx;
 
-        /*  Buffer  flush */
+        /* 如果当前 Buffer 是空的，直接返回，不需要 flush */
         if (ctx->current_counts[idx] == 0) return;
 
         size_t bytes_vec = ctx->current_counts[idx] * ctx->dimensions * sizeof(float);
 
-        /*  GPU  */
+        /* 计算 GPU 显存目标偏移 */
         float* d_dest = ctx->d_vectors_base + (ctx->total_uploaded * ctx->dimensions);
 
-        /* ---  1:  DMA  (H2D) --- */
-        /*  (0) */
+        /* --- 步骤 1: 异步 DMA 传输 (H2D) --- */
+        /* 使用默认流 (0)，或者你可以传入一个专用流 */
         cudaMemcpyAsync(d_dest, ctx->h_vec_buffers[idx], bytes_vec, cudaMemcpyHostToDevice, 0);
 
-        /* ---  2:  Event --- */
-        /*  GPU: " Memcpy  Event  Signaled" */
+        /* --- 步骤 2: 记录 Event --- */
+        /* 告诉 GPU: "当你搞定上面那个 Memcpy 后，把这个 Event 设为 Signaled" */
         cudaEventRecord((cudaEvent_t)ctx->events[idx], 0);
 
-        /*  */
+        /* 更新统计 */
         ctx->total_uploaded += ctx->current_counts[idx];
-        ctx->current_counts[idx] = 0; /*  */
+        ctx->current_counts[idx] = 0; /* 清空计数，准备下一次复用 */
 
-        /* ---  3:  (Ping-Pong) --- */
+        /* --- 步骤 3: 切换索引 (Ping-Pong) --- */
         int next_idx = 1 - idx;
 
-        /* ---  4:  Buffer  --- */
-        /* CPU  GPU  next_idx Buffer  */
-        /*  GPU  GPU CPU  */
+        /* --- 步骤 4: 等待下一个 Buffer 可用 --- */
+        /* CPU 必须等待 GPU 完成对 next_idx Buffer 的操作（也就是上上一轮的传输） */
+        /* 如果 GPU 跑得快，这里立即返回；如果 GPU 慢，CPU 会在这里阻塞，防止覆盖数据 */
         cudaEventSynchronize((cudaEvent_t)ctx->events[next_idx]);
 
         ctx->active_buf_idx = next_idx;
@@ -215,7 +215,7 @@ extern "C" {
     {
         if (!ctx) return;
 
-        /*  GPU  */
+        /* 确保所有 GPU 任务完成 */
         cudaDeviceSynchronize();
 
         for (int i = 0; i < 2; i++) {
@@ -230,27 +230,26 @@ extern "C" {
         }
     }
 
-    /*  */
+    /* 辅助清理函数 */
     void
     cuda_cleanup_memory(float* d_query_batch, int* d_cluster_size, float* d_cluster_vectors,
-                    float* d_cluster_centers, int* d_initial_indices, float* d_topk_dist, int* d_topk_index)
+                    float* d_cluster_centers, float* d_topk_dist, int* d_topk_index)
     {
         if (d_query_batch) cudaFree(d_query_batch);
         if (d_cluster_size) cudaFree(d_cluster_size);
         if (d_cluster_vectors) cudaFree(d_cluster_vectors);
         if (d_cluster_centers) cudaFree(d_cluster_centers);
-        if (d_initial_indices) cudaFree(d_initial_indices);
         if (d_topk_dist) cudaFree(d_topk_dist);
         if (d_topk_index) cudaFree(d_topk_index);
     }
 
-    /* CUDA  */
+    /* CUDA 错误检查函数 */
     void cuda_device_synchronize(void)
     {
         cudaDeviceSynchronize();
     }
 
-    /*  CUDA  */
+    /* 获取最后一个 CUDA 错误的字符串描述 */
     const char* cuda_get_last_error_string(void)
     {
         cudaError_t err = cudaGetLastError();
@@ -260,7 +259,7 @@ extern "C" {
         return cudaGetErrorString(err);
     }
 
-    /*  CUDA  true */
+    /* 检查最后一个 CUDA 错误，如果有错误返回 true */
     bool cuda_check_last_error(void)
     {
         cudaError_t err = cudaGetLastError();

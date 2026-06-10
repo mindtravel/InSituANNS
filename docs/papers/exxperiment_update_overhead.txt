@@ -1,0 +1,58 @@
+\subsection{Update Overhead}
+
+We test update sizes of 10M, 50M, and 100M vectors, corresponding to 1\%, 5\%, and 10\% of SIFT-1B.
+
+Table~\ref{tab:update-overlay} shows that lightweight updates preserve search
+quality. For \ourname{}-Exact, the absolute Recall@10 change remains below
+$8\times10^{-5}$ across all tested settings. \ourname{}-PQ also remains stable,
+with the largest absolute Recall@10 change around $10^{-3}$ at the 100M-update
+setting. This slightly larger variation is expected because inserted vectors
+are first processed by PQ-based candidate pruning before exact verification.
+
+The query-time overhead differs between the two modes. \ourname{}-Exact pays
+additional scan cost because each probed IVF list may contain both a main
+snapshot range and a published-delta range in host memory. For batch size 2048,
+throughput overhead ranges from about 9.07\% to 23.73\% as the deltas and tombstones grow with update size, with larger overhead observed at
+batch size 8, where fixed scheduling and merge costs are harder to amortize.
+
+\ourname{}-PQ is much less sensitive to the combined growth of published deltas
+and tombstones. This is because the delta is stored as compact residual-PQ codes
+and participates in the same GPU-side pruning path as the main index, while the
+CPU still performs exact re-ranking only over a bounded candidate set. As a
+result, the additional query-time work remains small even under high-churn or
+sizable updates. This shows that \ourname{}-PQ is not only efficient for static
+search, but also well suited to handle large updates with minimal
+query-time overhead.
+
+
+\begin{table}[t]
+\centering
+\small
+\caption{
+Query-time overhead of lightweight updates on SIFT-1B. Throughput overhead is computed
+as $1-\mathrm{QPS}_{update}/\mathrm{QPS}_{base}$, where
+the base is the no-update baseline.
+}
+\label{tab:update-overlay}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{llrrrr}
+\toprule
+\textbf{\ourname{} mode} & \textbf{BS} & \textbf{Insert/Delete}
+& \textbf{QPS Overhead} & $\mathbf{|\Delta R@10|}$
+& \textbf{$\Delta$P50 / $\Delta$P99} \\
+\midrule
+Exact & 8    & 10M/10M   & 10.89\% & 0.00006 & 12.79\% / -24.71\% \\
+Exact & 8    & 50M/50M   & 31.62\% & 0.00005 & 47.56\% / -2.78\% \\
+Exact & 2048 & 10M/10M   & 9.07\%  & 0.00008 & 9.79\% / 11.62\% \\
+Exact & 2048 & 50M/50M   & 16.76\% & 0.00007 & 19.26\% / 19.64\% \\
+Exact & 2048 & 100M/100M & 23.73\% & 0.00008 & 33.02\% / 31.55\% \\
+\midrule
+PQ    & 8    & 10M/10M   & -2.80\% & 0.00006 & -2.14\% / -15.91\% \\
+PQ    & 8    & 50M/50M   & -3.01\% & 0.00041 & -2.58\% / -12.01\% \\
+PQ    & 8    & 100M/100M & 0.10\%  & 0.00101 & 0.87\% / -17.64\% \\
+PQ    & 2048 & 10M/10M   & -2.30\% & 0.00005 & -2.09\% / -2.87\% \\
+PQ    & 2048 & 50M/50M   & -1.34\% & 0.00042 & -1.75\% / -1.56\% \\
+PQ    & 2048 & 100M/100M & -1.77\% & 0.00101 & -1.38\% / -2.18\% \\
+\bottomrule
+\end{tabular}}
+\end{table}

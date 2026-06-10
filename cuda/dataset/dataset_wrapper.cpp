@@ -6,27 +6,27 @@
 
 extern "C" {
 /**
- * C ClusterDataset
+ * C包装函数：创建 ClusterDataset 对象
  *
- * @return  ClusterDataset
+ * @return 返回 ClusterDataset 指针
  */
 ClusterDataset* cluster_dataset_create(void) {
     try {
         ClusterDataset* dataset = new ClusterDataset();
         return dataset;
     } catch (const std::exception& e) {
-        fprintf(stderr, "cluster_dataset_create:  - %s\n", e.what());
+        fprintf(stderr, "cluster_dataset_create: 异常 - %s\n", e.what());
         return nullptr;
     } catch (...) {
-        fprintf(stderr, "cluster_dataset_create: \n");
+        fprintf(stderr, "cluster_dataset_create: 未知异常\n");
         return nullptr;
     }
 }
 
 /**
- * C ClusterDataset
+ * C包装函数：销毁 ClusterDataset 对象
  *
- * @param dataset ClusterDataset
+ * @param dataset ClusterDataset 指针
  */
 void cluster_dataset_destroy(ClusterDataset* dataset) {
     if (!dataset) {
@@ -36,29 +36,30 @@ void cluster_dataset_destroy(ClusterDataset* dataset) {
         dataset->release();
         delete dataset;
     } catch (const std::exception& e) {
-        fprintf(stderr, "cluster_dataset_destroy:  - %s\n", e.what());
+        fprintf(stderr, "cluster_dataset_destroy: 异常 - %s\n", e.what());
     } catch (...) {
-        fprintf(stderr, "cluster_dataset_destroy: \n");
+        fprintf(stderr, "cluster_dataset_destroy: 未知异常\n");
     }
 }
 
 /**
- * C K-means  ClusterDataset
+ * C包装函数：使用 K-means 初始化 ClusterDataset
  *
- * @param dataset_ptr ClusterDataset
- * @param h_data  [n_total_vectors, vector_dim]host
- * @param n_total_vectors
- * @param vector_dim
- * @param n_clusters cluster
- * @param h_objective K-meansnullptr
- * @param kmeans_iters K-means
- * @param use_minibatch minibatch
- * @param distance_mode 0=L2, 1=COSINE
- * @param seed
- * @param batch_size
- * @param device_id GPUID
- * @return 0-1
+ * @param dataset_ptr ClusterDataset 指针
+ * @param h_data 输入数据 [n_total_vectors, vector_dim]（host指针）
+ * @param n_total_vectors 总向量数
+ * @param vector_dim 向量维度
+ * @param n_clusters cluster数量
+ * @param h_objective 可选的输出：K-means目标函数值（可以为nullptr）
+ * @param kmeans_iters K-means迭代次数
+ * @param use_minibatch 是否使用minibatch算法
+ * @param distance_mode 距离类型（0=L2, 1=COSINE）
+ * @param seed 随机种子
+ * @param batch_size 批处理大小
+ * @param device_id GPU设备ID
+ * @return 0表示成功，-1表示失败
  */
+
 int cluster_dataset_init_with_kmeans(
     ClusterDataset* dataset,
     float* h_data,
@@ -71,28 +72,29 @@ int cluster_dataset_init_with_kmeans(
     int distance_mode,
     unsigned int seed,
     int batch_size,
-    int device_id
+    int device_id,
+    float* h_l2norm  // 添加 l2norm 参数
 ) {
     if (!dataset) {
-        fprintf(stderr, "cluster_dataset_init_with_kmeans: dataset_ptr  NULL\n");
+        fprintf(stderr, "cluster_dataset_init_with_kmeans: dataset_ptr 为 NULL\n");
         return -1;
     }
 
     if (!h_data) {
-        fprintf(stderr, "cluster_dataset_init_with_kmeans: h_data  NULL\n");
+        fprintf(stderr, "cluster_dataset_init_with_kmeans: h_data 为 NULL\n");
         return -1;
     }
 
     try {
         DistanceType dist_type = (distance_mode == 0) ? L2_DISTANCE : COSINE_DISTANCE;
 
-        //  init_with_kmeans
+        // 使用 init_with_kmeans 函数，传入用户数据
         dataset->init_with_kmeans(
             n_total_vectors,
             vector_dim,
             n_clusters,
             h_objective,
-            h_data,  //
+            h_data,  // 传入用户数据
             kmeans_iters,
             use_minibatch != 0,
             dist_type,
@@ -100,21 +102,25 @@ int cluster_dataset_init_with_kmeans(
             batch_size,
             device_id
         );
+        if (h_l2norm && dataset->vector_l2_norm) {
+            std::memcpy(h_l2norm, dataset->vector_l2_norm,
+                        (size_t)n_total_vectors * sizeof(float));
+        }
 
         return 0;
     } catch (const std::exception& e) {
-        fprintf(stderr, "cluster_dataset_init_with_kmeans:  - %s\n", e.what());
+        fprintf(stderr, "cluster_dataset_init_with_kmeans: 异常 - %s\n", e.what());
         return -1;
     } catch (...) {
-        fprintf(stderr, "cluster_dataset_init_with_kmeans: \n");
+        fprintf(stderr, "cluster_dataset_init_with_kmeans: 未知异常\n");
         return -1;
     }
 }
 
 /**
- * C ClusterDataset
+ * C包装函数：释放 ClusterDataset 占用的内存
  *
- * @param dataset ClusterDataset
+ * @param dataset ClusterDataset 指针
  */
 void cluster_dataset_release(ClusterDataset* dataset) {
     if (!dataset) {
@@ -123,17 +129,17 @@ void cluster_dataset_release(ClusterDataset* dataset) {
     try {
         dataset->release();
     } catch (const std::exception& e) {
-        fprintf(stderr, "cluster_dataset_release:  - %s\n", e.what());
+        fprintf(stderr, "cluster_dataset_release: 异常 - %s\n", e.what());
     } catch (...) {
-        fprintf(stderr, "cluster_dataset_release: \n");
+        fprintf(stderr, "cluster_dataset_release: 未知异常\n");
     }
 }
 
 /**
- * C ClusterDataset
+ * C包装函数：检查 ClusterDataset 是否有效
  *
- * @param dataset ClusterDataset
- * @return 10
+ * @param dataset ClusterDataset 指针
+ * @return 1表示有效，0表示无效
  */
 int cluster_dataset_is_valid(ClusterDataset* dataset) {
     if (!dataset) {
@@ -147,36 +153,36 @@ int cluster_dataset_is_valid(ClusterDataset* dataset) {
 }
 
 /**
- * C ClusterDataset
+ * C包装函数：获取 ClusterDataset 的数据指针（用于读取）
  *
- * @param dataset ClusterDataset
- * @param reordered_data_out
- * @param reordered_indices_out
- * @param centroids_out
- * @param cluster_info_out cluster
- * @param n_total_vectors_out
- * @param vector_dim_out
- * @return 0-1
+ * @param dataset ClusterDataset 指针
+ * @param reordered_data_out 输出：重排后的数据指针
+ * @param reordered_indices_out 输出：重排后的索引指针
+ * @param centroids_out 输出：聚类中心指针
+ * @param cluster_info_out 输出：cluster信息结构
+ * @param n_total_vectors_out 输出：总向量数
+ * @param vector_dim_out 输出：向量维度
+ * @return 0表示成功，-1表示失败
  */
 int cluster_dataset_get_data(
     ClusterDataset* dataset,
     float** reordered_data_out,
     int** reordered_indices_out,
     float** centroids_out,
-    long long** cluster_offsets_out,  //  long long*  ClusterInfo.offsets
+    long long** cluster_offsets_out,  // 改为 long long* 以匹配 ClusterInfo.offsets
     int** cluster_counts_out,
     int* n_clusters_out,
     int* n_total_vectors_out,
     int* vector_dim_out
 ) {
     if (!dataset) {
-        fprintf(stderr, "cluster_dataset_get_data: dataset_ptr  NULL\n");
+        fprintf(stderr, "cluster_dataset_get_data: dataset_ptr 为 NULL\n");
         return -1;
     }
 
     try {
         if (!dataset->is_valid()) {
-            fprintf(stderr, "cluster_dataset_get_data: dataset \n");
+            fprintf(stderr, "cluster_dataset_get_data: dataset 无效\n");
             return -1;
         }
 
@@ -207,11 +213,12 @@ int cluster_dataset_get_data(
 
         return 0;
     } catch (const std::exception& e) {
-        fprintf(stderr, "cluster_dataset_get_data:  - %s\n", e.what());
+        fprintf(stderr, "cluster_dataset_get_data: 异常 - %s\n", e.what());
         return -1;
     } catch (...) {
-        fprintf(stderr, "cluster_dataset_get_data: \n");
+        fprintf(stderr, "cluster_dataset_get_data: 未知异常\n");
         return -1;
     }
 }
 }
+

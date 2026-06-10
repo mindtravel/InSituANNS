@@ -1,8 +1,5 @@
 // kmeans_reorder_utils.cu
 #include "kmeans_reorder_utils.cuh"
-#include <cstring>
-#include <thread>
-#include <algorithm>
 
 // ============================================================
 // GPU Kernels Implementation
@@ -26,8 +23,8 @@ __global__ void kernel_count_clusters(const int* __restrict__ assign,
 
 // Pass2: compute output positions per element by atomicAdd on write_ptr (uint64)
 __global__ void kernel_compute_positions_u64(const int* __restrict__ assign,
-                                            unsigned long long* __restrict__ write_ptr, // [k]
-                                            unsigned long long* __restrict__ out_pos,   // [n] (batch-local or global)
+                                            unsigned long long* __restrict__ write_ptr,
+                                            unsigned long long* __restrict__ out_pos,
                                             int n, int k,
                                             unsigned int* __restrict__ invalid_counter) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -43,10 +40,9 @@ __global__ void kernel_compute_positions_u64(const int* __restrict__ assign,
     }
 }
 
-// Pass3: scatter global indices into permutation array:
-// perm[p] = global_index
-__global__ void kernel_scatter_perm(const unsigned long long* __restrict__ pos, // [curB]
-                                   int* __restrict__ perm,                     // [n]
+// Pass3: scatter global indices into permutation array
+__global__ void kernel_scatter_perm(const unsigned long long* __restrict__ pos,
+                                   int* __restrict__ perm,
                                    int base, int curB, unsigned long long n,
                                    unsigned int* __restrict__ oob_counter) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -58,82 +54,4 @@ __global__ void kernel_scatter_perm(const unsigned long long* __restrict__ pos, 
             if (oob_counter) atomicAdd(oob_counter, 1u);
         }
     }
-}
-
-// ============================================================
-// Host-side Utility Functions Implementation
-// ============================================================
-
-/**
- * permutationCPU
- */
-void cpu_reorder_vectors_by_permutation(
-    const float* h_data_in,    // [n, dim] CPU
-    const int* h_perm,         // [n] CPU permutation array
-    float* h_data_out,         // [n, dim] CPU output
-    int n, int dim
-) {
-    if (!h_data_in || !h_perm || !h_data_out || n <= 0 || dim <= 0) {
-        fprintf(stderr, "[reorder] ERROR: Invalid parameters for cpu_reorder_vectors_by_permutation\n");
-        return;
-    }
-
-    // out[p] = in[perm[p]]
-    const int num_threads = std::max(1u, std::thread::hardware_concurrency());
-    const int chunk = (n + num_threads - 1) / num_threads;
-    std::vector<std::thread> th;
-    th.reserve(num_threads);
-
-    for (int t = 0; t < num_threads; ++t) {
-        th.emplace_back([=]() {
-            int p0 = t * chunk;
-            int p1 = std::min(n, p0 + chunk);
-            for (int p = p0; p < p1; ++p) {
-                int i = h_perm[p];
-                // perm
-                if (i < 0 || i >= n) continue;
-                const float* src = h_data_in + (size_t)i * dim;
-                float* dst = h_data_out + (size_t)p * dim;
-                std::memcpy(dst, src, sizeof(float) * (size_t)dim);
-            }
-        });
-    }
-
-    for (auto& x : th) x.join();
-}
-
-/**
- * permutationCPU
- */
-void cpu_reorder_indices_by_permutation(
-    const int* h_indices_in,   // [n] CPU
-    const int* h_perm,         // [n] CPU permutation array
-    int* h_indices_out,        // [n] CPU
-    int n
-) {
-    if (!h_indices_in || !h_perm || !h_indices_out || n <= 0) {
-        fprintf(stderr, "[reorder] ERROR: Invalid parameters for cpu_reorder_indices_by_permutation\n");
-        return;
-    }
-
-    // out[p] = in[perm[p]]
-    const int num_threads = std::max(1u, std::thread::hardware_concurrency());
-    const int chunk = (n + num_threads - 1) / num_threads;
-    std::vector<std::thread> th;
-    th.reserve(num_threads);
-
-    for (int t = 0; t < num_threads; ++t) {
-        th.emplace_back([=]() {
-            int p0 = t * chunk;
-            int p1 = std::min(n, p0 + chunk);
-            for (int p = p0; p < p1; ++p) {
-                int i = h_perm[p];
-                // perm
-                if (i < 0 || i >= n) continue;
-                h_indices_out[p] = h_indices_in[i];
-            }
-        });
-    }
-
-    for (auto& x : th) x.join();
 }

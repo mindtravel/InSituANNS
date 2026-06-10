@@ -1,0 +1,7 @@
+trial,distribution,rows,sources,local_k,global_k,thread_topk,backend,variant,latency_ms,qps,recall_at_k,idx_recall_at_k,missing_count,source_mismatch,policy_mismatch_count,policy_match,pass,expected_pass,detected
+0,uniform_random,64,256,8,8,2,tiered,none,0.0147344,4.34358e+06,0.753906,0.753906,126,0,0,1,1,1,1
+0,concentrated_winners,64,256,16,8,2,tiered,none,0.0186896,3.42436e+06,0.25,0.25,384,0,0,1,1,1,1
+0,block_hotspot,64,256,16,8,2,tiered,none,0.0186896,3.42436e+06,0.25,0.25,384,0,0,1,1,1,1
+0,clustered_by_source,64,256,8,8,2,tiered,none,0.0105264,6.07995e+06,0.25,0.25,384,0,0,1,1,1,1
+0,adversarial_keep_plus_one,64,256,8,8,2,tiered,none,0.0147264,4.34594e+06,0.25,0.25,384,0,0,1,1,1,1
+0,duplicates_and_ties,64,256,8,8,2,tiered,none,0.0106592,6.0042e+06,1,0,0,0,0,1,1,1,1

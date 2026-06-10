@@ -1,0 +1,197 @@
+# =============================================================================
+# CUDA / RAPIDS dependency entry point
+#
+# Treat the conda environment as the dependency prefix, but keep that detail
+# centralized here so target CMake files do not hard-code CONDA_PREFIX paths.
+# =============================================================================
+
+function(_insituann_prepend_unique var value)
+    if(NOT value)
+        return()
+    endif()
+    list(FIND ${var} "${value}" _idx)
+    if(_idx EQUAL -1)
+        set(${var} "${value};${${var}}" PARENT_SCOPE)
+    endif()
+endfunction()
+
+function(_insituann_pick_conda_prefix out_var)
+    set(_candidates)
+
+    if(DEFINED ENV{INSITUANN_CONDA_PREFIX})
+        list(APPEND _candidates "$ENV{INSITUANN_CONDA_PREFIX}")
+    endif()
+
+    if(DEFINED ENV{CONDA_PREFIX})
+        list(APPEND _candidates "$ENV{CONDA_PREFIX}")
+        get_filename_component(_conda_parent "$ENV{CONDA_PREFIX}" DIRECTORY)
+        if(EXISTS "${_conda_parent}/envs/insituann")
+            list(APPEND _candidates "${_conda_parent}/envs/insituann")
+        endif()
+        if(EXISTS "$ENV{CONDA_PREFIX}/envs/insituann")
+            list(APPEND _candidates "$ENV{CONDA_PREFIX}/envs/insituann")
+        endif()
+    endif()
+
+    foreach(_prefix IN LISTS _candidates)
+        if(EXISTS "${_prefix}/include" AND EXISTS "${_prefix}/lib")
+            if(EXISTS "${_prefix}/lib/libcuvs.so" OR EXISTS "${_prefix}/lib/cmake/cuvs/cuvs-config.cmake")
+                set(${out_var} "${_prefix}" PARENT_SCOPE)
+                return()
+            endif()
+        endif()
+    endforeach()
+
+    set(${out_var} "" PARENT_SCOPE)
+endfunction()
+
+function(_insituann_alias_if_target alias target)
+    if(TARGET "${target}" AND NOT TARGET "${alias}")
+        add_library("${alias}" INTERFACE IMPORTED GLOBAL)
+        target_link_libraries("${alias}" INTERFACE "${target}")
+    endif()
+endfunction()
+
+function(_insituann_library_alias alias lib_name)
+    if(TARGET "${alias}")
+        return()
+    endif()
+    find_library(_lib_path NAMES "${lib_name}" PATHS "${INSITUANN_CONDA_PREFIX}/lib" NO_DEFAULT_PATH)
+    if(NOT _lib_path)
+        find_library(_lib_path NAMES "${lib_name}")
+    endif()
+    if(_lib_path)
+        add_library("${alias}" UNKNOWN IMPORTED GLOBAL)
+        set_target_properties("${alias}" PROPERTIES IMPORTED_LOCATION "${_lib_path}")
+    endif()
+    unset(_lib_path CACHE)
+endfunction()
+
+function(_insituann_import_shared alias path)
+    if(TARGET "${alias}" OR NOT EXISTS "${path}")
+        return()
+    endif()
+    add_library("${alias}" SHARED IMPORTED GLOBAL)
+    set_target_properties("${alias}" PROPERTIES IMPORTED_LOCATION "${path}")
+endfunction()
+
+_insituann_pick_conda_prefix(_insituann_conda_prefix)
+if(_insituann_conda_prefix)
+    set(INSITUANN_CONDA_PREFIX "${_insituann_conda_prefix}" CACHE PATH "Conda prefix containing RAPIDS/cuVS" FORCE)
+    _insituann_prepend_unique(CMAKE_PREFIX_PATH "${INSITUANN_CONDA_PREFIX}")
+    _insituann_prepend_unique(CMAKE_LIBRARY_PATH "${INSITUANN_CONDA_PREFIX}/lib")
+    _insituann_prepend_unique(CMAKE_INCLUDE_PATH "${INSITUANN_CONDA_PREFIX}/include")
+    set(CMAKE_PREFIX_PATH "${CMAKE_PREFIX_PATH}" CACHE STRING "CMake package prefixes" FORCE)
+    set(CMAKE_LIBRARY_PATH "${CMAKE_LIBRARY_PATH}" CACHE STRING "Library search path" FORCE)
+    set(CMAKE_INCLUDE_PATH "${CMAKE_INCLUDE_PATH}" CACHE STRING "Include search path" FORCE)
+else()
+    message(WARNING "RAPIDS conda prefix not found. Set INSITUANN_CONDA_PREFIX or activate conda env 'insituann'.")
+endif()
+
+find_package(CUDAToolkit REQUIRED)
+if(CUDAToolkit_VERSION VERSION_LESS "12.0")
+    message(FATAL_ERROR "InSituANN requires CUDA Toolkit >= 12.0, but CMake found ${CUDAToolkit_VERSION} at ${CUDAToolkit_ROOT}.")
+endif()
+find_package(OpenMP QUIET)
+find_package(raft CONFIG REQUIRED)
+find_package(rmm CONFIG QUIET)
+find_package(cuvs CONFIG REQUIRED)
+
+if(CMAKE_CUDA_COMPILER_VERSION AND CUDAToolkit_VERSION)
+    string(REGEX MATCH "^[0-9]+" _insituann_nvcc_major "${CMAKE_CUDA_COMPILER_VERSION}")
+    string(REGEX MATCH "^[0-9]+" _insituann_toolkit_major "${CUDAToolkit_VERSION}")
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "12.0")
+        message(FATAL_ERROR "InSituANN requires CUDA nvcc >= 12.0, but CMake is using ${CMAKE_CUDA_COMPILER_VERSION}: ${CMAKE_CUDA_COMPILER}")
+    endif()
+    if(NOT _insituann_nvcc_major STREQUAL _insituann_toolkit_major)
+        message(FATAL_ERROR "CUDA compiler ${CMAKE_CUDA_COMPILER_VERSION} and CUDAToolkit ${CUDAToolkit_VERSION} do not match.")
+    endif()
+endif()
+
+set(INSITUANN_RAPIDS_INCLUDE_DIR "${INSITUANN_CONDA_PREFIX}/include" CACHE PATH "RAPIDS include directory")
+set(INSITUANN_RAPIDS_LIBRARY_DIR "${INSITUANN_CONDA_PREFIX}/lib" CACHE PATH "RAPIDS library directory")
+
+_insituann_import_shared(insituann_conda_stdlib "${INSITUANN_CONDA_PREFIX}/lib/libstdc++.so.6")
+_insituann_import_shared(insituann_conda_gcc_s "${INSITUANN_CONDA_PREFIX}/lib/libgcc_s.so.1")
+_insituann_import_shared(insituann_conda_ssl "${INSITUANN_CONDA_PREFIX}/lib/libssl.so.3")
+_insituann_import_shared(insituann_conda_crypto "${INSITUANN_CONDA_PREFIX}/lib/libcrypto.so.3")
+
+if(TARGET insituann_conda_ssl AND TARGET insituann_conda_crypto)
+    set(OPENSSL_ROOT_DIR "${INSITUANN_CONDA_PREFIX}" CACHE PATH "OpenSSL root directory" FORCE)
+    set(OPENSSL_USE_STATIC_LIBS FALSE CACHE BOOL "Use static OpenSSL" FORCE)
+    set(OPENSSL_INCLUDE_DIR "${INSITUANN_CONDA_PREFIX}/include" CACHE PATH "OpenSSL include directory" FORCE)
+    set(OPENSSL_SSL_LIBRARY "${INSITUANN_CONDA_PREFIX}/lib/libssl.so.3" CACHE FILEPATH "OpenSSL SSL library" FORCE)
+    set(OPENSSL_CRYPTO_LIBRARY "${INSITUANN_CONDA_PREFIX}/lib/libcrypto.so.3" CACHE FILEPATH "OpenSSL Crypto library" FORCE)
+    set(OPENSSL_LIBRARIES "${OPENSSL_SSL_LIBRARY};${OPENSSL_CRYPTO_LIBRARY}" CACHE STRING "OpenSSL libraries" FORCE)
+endif()
+
+add_library(insituann_rapids INTERFACE)
+target_include_directories(insituann_rapids INTERFACE
+    "${INSITUANN_RAPIDS_INCLUDE_DIR}"
+)
+target_link_libraries(insituann_rapids INTERFACE
+    CUDA::cudart
+    CUDA::cublas
+    CUDA::curand
+    CUDA::cusparse
+    raft::raft
+    cuvs::cuvs
+)
+if(TARGET rmm::rmm)
+    target_link_libraries(insituann_rapids INTERFACE rmm::rmm)
+endif()
+if(TARGET insituann_conda_ssl)
+    target_link_libraries(insituann_rapids INTERFACE insituann_conda_ssl)
+endif()
+if(TARGET insituann_conda_crypto)
+    target_link_libraries(insituann_rapids INTERFACE insituann_conda_crypto)
+endif()
+if(TARGET insituann_conda_stdlib)
+    target_link_libraries(insituann_rapids INTERFACE insituann_conda_stdlib)
+endif()
+if(TARGET insituann_conda_gcc_s)
+    target_link_libraries(insituann_rapids INTERFACE insituann_conda_gcc_s)
+endif()
+
+# Keep existing target_link_libraries(... cublas cuvs raft ...) calls working
+# while routing them through imported targets.
+_insituann_alias_if_target(cudart CUDA::cudart)
+_insituann_alias_if_target(cublas CUDA::cublas)
+_insituann_alias_if_target(curand CUDA::curand)
+_insituann_alias_if_target(cusparse CUDA::cusparse)
+_insituann_alias_if_target(raft raft::raft)
+_insituann_alias_if_target(cuvs cuvs::cuvs)
+if(TARGET rmm::rmm)
+    _insituann_alias_if_target(rmm rmm::rmm)
+endif()
+
+if(TARGET CUDA::nvtx3)
+    _insituann_alias_if_target(nvToolsExt CUDA::nvtx3)
+elseif(TARGET CUDA::nvToolsExt)
+    _insituann_alias_if_target(nvToolsExt CUDA::nvToolsExt)
+else()
+    _insituann_library_alias(nvToolsExt nvToolsExt)
+endif()
+
+set(CUDA_INCLUDE_DIR "${CUDAToolkit_INCLUDE_DIRS}" CACHE PATH "CUDA include directory" FORCE)
+set(CUDA_INCLUDE_DIRS "${CUDAToolkit_INCLUDE_DIRS}" CACHE PATH "CUDA include directories" FORCE)
+set(CUDA_LIB_DIR "${CUDAToolkit_LIBRARY_DIR}" CACHE PATH "CUDA library directory" FORCE)
+set(CUDA_LIBRARIES CUDA::cudart CUDA::curand CUDA::cublas CUDA::cusparse CACHE STRING "CUDA imported targets" FORCE)
+
+option(INSITUANN_ENABLE_BUILD_RPATH "Embed CUDA/Conda runtime paths into build-tree binaries" OFF)
+if(INSITUANN_ENABLE_BUILD_RPATH AND INSITUANN_CONDA_PREFIX)
+    set(CMAKE_BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR};${INSITUANN_CONDA_PREFIX}/lib;${CMAKE_BUILD_RPATH}" CACHE STRING "Build-tree runtime library path" FORCE)
+    set(CMAKE_INSTALL_RPATH "${CUDAToolkit_LIBRARY_DIR};${INSITUANN_CONDA_PREFIX}/lib;${CMAKE_INSTALL_RPATH}" CACHE STRING "Install-tree runtime library path" FORCE)
+    set(CMAKE_SKIP_BUILD_RPATH FALSE CACHE BOOL "Use build-tree RPATH" FORCE)
+else()
+    set(CMAKE_BUILD_RPATH "" CACHE STRING "Build-tree runtime library path" FORCE)
+    set(CMAKE_INSTALL_RPATH "" CACHE STRING "Install-tree runtime library path" FORCE)
+    set(CMAKE_SKIP_BUILD_RPATH TRUE CACHE BOOL "Skip build-tree RPATH; use scripts/env LD_LIBRARY_PATH" FORCE)
+endif()
+set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE CACHE BOOL "Do not use install RPATH in build tree" FORCE)
+
+message(STATUS "InSituANN conda prefix: ${INSITUANN_CONDA_PREFIX}")
+message(STATUS "CUDAToolkit include: ${CUDAToolkit_INCLUDE_DIRS}")
+message(STATUS "CUDAToolkit library dir: ${CUDAToolkit_LIBRARY_DIR}")
+message(STATUS "OpenSSL SSL lib: ${OPENSSL_SSL_LIBRARY}")
+message(STATUS "OpenSSL Crypto lib: ${OPENSSL_CRYPTO_LIBRARY}")

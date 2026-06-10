@@ -1,5 +1,5 @@
 /**
- * KMeansClustering ClusteringInterface ivf_kmeans
+ * KMeansClustering：实现 ClusteringInterface，包装现有 ivf_kmeans。
  */
 #include "clustering/clustering.cuh"
 #include "clustering/kmeans/kmeans.cuh"
@@ -11,7 +11,7 @@ namespace {
 
 void free_result_buffers(
     float* reordered_data,
-    int* reordered_indices,
+    idx_t* reordered_indices,
     float* h_centroids,
     ClusterInfo* info
 ) {
@@ -48,20 +48,22 @@ void KMeansClustering::fit(const float* h_data, int n, int dim, const Clustering
     const size_t centroid_size = (size_t)k * dim;
 
     float* reordered_data = (float*)std::malloc(data_size * sizeof(float));
-    int* reordered_indices = (int*)std::malloc((size_t)n * sizeof(int));
+    idx_t* reordered_indices = (idx_t*)std::malloc((size_t)n * sizeof(idx_t));
     float* h_centroids = (float*)std::malloc(centroid_size * sizeof(float));
     if (!reordered_data || !reordered_indices || !h_centroids) {
         free_result_buffers(reordered_data, reordered_indices, h_centroids, nullptr);
         throw std::bad_alloc();
     }
 
-    int* original_indices = (int*)std::malloc((size_t)n * sizeof(int));
+    idx_t* original_indices = (idx_t*)std::malloc((size_t)n * sizeof(idx_t));
     if (!original_indices) {
         free_result_buffers(reordered_data, reordered_indices, h_centroids, nullptr);
         throw std::bad_alloc();
     }
     for (int i = 0; i < n; ++i) original_indices[i] = i;
 
+    /* 直接使用原始数据指针，不创建 pinned memory 副本。
+     * H2D 传输将退化为同步，但避免了额外的内存复制。 */
     KMeansCase kmeans_cfg;
     kmeans_cfg.n = n;
     kmeans_cfg.dim = dim;
@@ -70,7 +72,8 @@ void KMeansClustering::fit(const float* h_data, int n, int dim, const Clustering
     kmeans_cfg.minibatch_iters = cfg.max_iters * 4;
     kmeans_cfg.seed = cfg.seed;
     kmeans_cfg.dist = cfg.distance_mode;
-    kmeans_cfg.dtype = USE_FP32;
+    kmeans_cfg.precision = cfg.compute_precision;
+    kmeans_cfg.use_flash_assign = kmeans_uses_flash_assign(cfg.assign_operator);
 
     init_centroids_by_sampling(kmeans_cfg, h_data, h_centroids);
 
@@ -96,9 +99,10 @@ void KMeansClustering::fit(const float* h_data, int n, int dim, const Clustering
         cfg.use_minibatch,
         cfg.device_id,
         cfg.batch_size,
-        nullptr,
+        cfg.h_objective,
         original_indices,
-        reordered_indices
+        reordered_indices,
+        cfg.reorder_policy
     );
     std::free(original_indices);
     if (!ok) {
@@ -120,6 +124,7 @@ void KMeansClustering::fit(const float* h_data, int n, int dim, const Clustering
     result_.cluster_info = &cluster_info_;
     result_.n_vectors = n;
     result_.dim = dim;
+    result_.reordered_data_owned = true;  // 非原地操作，聚类器拥有数据所有权
     fitted_ = true;
 }
 
@@ -127,12 +132,25 @@ ClusteringResult KMeansClustering::get_result() {
     return result_;
 }
 
+float* KMeansClustering::release_reordered_data() {
+    if (!fitted_ || !result_.reordered_data_owned) {
+        return nullptr;
+    }
+    float* ptr = result_.reordered_data;
+    result_.reordered_data = nullptr;
+    return ptr;
+}
+
 KMeansClustering::~KMeansClustering() {
     if (!fitted_) return;
+    // 如果 reordered_data 已经被转移（为 nullptr），则不释放
+    float* reordered_data_to_free = result_.reordered_data;
     free_result_buffers(
-        result_.reordered_data,
+        reordered_data_to_free,
         result_.reordered_indices,
         h_centroids_,
         &cluster_info_
     );
 }
+
+// KMeansClusteringInPlace 已移至 kmeans_clustering_inplace.cu

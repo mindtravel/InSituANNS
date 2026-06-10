@@ -1,0 +1,41 @@
+\section{Update Handling}
+\label{sec:update}
+
+Dynamic updates are not the primary target of our work. However, update-friendliness is a deliberate design goal of \ourname{}, not an incidental property. Rather than relying on costly graph rewiring or global in-place updates, \ourname{} treats the main IVF index as an immutable snapshot during query processing and supports updates with a snapshot--delta design. New vectors are appended to list-local delta buffers, while deletions are recorded in a tombstone bitmap. A query batch reads a consistent published state consisting of the main snapshot, the current delta segment, and the current tombstone bitmap. Accumulated changes can be consolidated by background rebuild, keeping the online path free of structural mutation; for \ourname{}-PQ, the published delta PQ codes are scanned and merged by the same GPU-side PQ pruning path as the main PQ codes.
+
+\textbf{Insertions.}
+Given an inserted vector $x$, \ourname{} assigns it to the nearest coarse
+centroid using the same centroid table as the main snapshot and appends it to
+the corresponding list-local delta buffer. Periodically, these mutable buffers
+are published as a cluster-major delta segment with its own offsets, lengths,
+and vector identifiers, so each probed IVF list can be scanned as a main range
+plus a delta range without per-vector indirection.
+
+For PQ-enabled search, inserted vectors are encoded using
+the current residual-PQ codebooks~\cite{jegou2010product}. The published delta stores both full vectors
+for exact verification and compact PQ codes for pruning, allowing main and delta
+candidates to share the same GPU pruning, hierarchical merge, and CPU
+re-ranking path. PQ codebooks are refreshed only when a background rebuild
+consolidates the delta into a new snapshot.
+
+\textbf{Tombstone-based deletions.}
+A deletion does not physically remove the vector from the cluster-major layout.
+Instead, \ourname{} records the deleted vector identifier in a tombstone bitmap.
+During search, tombstoned candidates are ignored before final output, and the
+exact verification stage performs a final tombstone check before returning the
+top-$K$ results. This avoids online list rewrites while guaranteeing that
+deleted vectors are not returned.
+
+\textbf{Background compaction and rebuild.}
+When the delta or tombstones grow large, \ourname{} builds a fresh immutable IVF
+snapshot in the background, folding inserts, removing deletions, and optionally
+refreshing residual-PQ assets. The validated snapshot is installed by an atomic
+swap, so pinned queries finish on the old state while later queries use the
+compacted layout.
+
+However, for billion-scale ANNS systems, index build time is a key deployment factor, not a negligible offline cost. Long build time slows tuning and data refresh, increases cost, and complicates model or data updates~\cite{singh2021freshdiskann,manohar2024parlayann}. To make snapshot refresh practical on the billion scale, we significantly accelerate IVF rebuild. We design a builder that leverages CAGRA~\cite{ootomo2024cagra} to accelerate both centroid training and
+full-dataset assignment. During training, each sampled vector retrieves a small
+set of candidate centroids from a CAGRA index built over the current centroid
+table, followed by exact GPU re-ranking within this candidate set. After
+training, the full base dataset is assigned in batches using the same
+CAGRA-assisted candidate selection and exact re-ranking procedure.

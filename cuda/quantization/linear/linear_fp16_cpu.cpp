@@ -1,6 +1,6 @@
 /**
- * LinearQuantizerFP16CPUhost  fp32 <-> fp16
- *  GPU half  binary16  GPU
+ * LinearQuantizerFP16CPU：host 侧 fp32 <-> fp16，先量化再上传可减传输。
+ * 使用与 GPU half 一致的 binary16 布局，便于与 GPU 码互通。
  */
 #include "quantization/linear/linear_fp16.cuh"
 #include <cstring>
@@ -23,7 +23,7 @@ static uint32_t float_to_uint32(float f) {
     return u;
 }
 
-//  float -> half (round to nearest) GPU half
+// 便携 float -> half (round to nearest)，与常见 GPU half 一致
 inline uint16_t float_to_half_rn(float f) {
     uint32_t fint = float_to_uint32(f);
     uint32_t sign = (fint >> 16) & 0x8000u;
@@ -42,7 +42,7 @@ inline uint16_t float_to_half_rn(float f) {
     return (uint16_t)(sign | (exp << 10) | (mant >> 13));
 }
 
-//  half -> float
+// 便携 half -> float
 inline float half_to_float(uint16_t h) {
     uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
     uint32_t exp_mant = (uint32_t)(h & 0x7fffu);
@@ -72,25 +72,31 @@ LinearQuantizerFP16CPU::LinearQuantizerFP16CPU(float scale, float zero_point)
 void LinearQuantizerFP16CPU::train(const float* /*h_data*/, int /*n*/, int /*dim*/) {}
 
 void LinearQuantizerFP16CPU::encode(const float* h_data, int n, int dim, void* h_codes) {
-    const int total = n * dim;
+    const size_t total = (size_t)n * dim;
     uint16_t* codes = static_cast<uint16_t*>(h_codes);
-    for (int i = 0; i < total; ++i) {
+    for (size_t i = 0; i < total; ++i) {
         float v = (h_data[i] - zero_point_) * scale_;
         codes[i] = float_to_half_rn(v);
     }
 }
 
 void LinearQuantizerFP16CPU::decode(const void* h_codes, int n, int dim, float* h_data) {
-    const int total = n * dim;
+    const size_t total = (size_t)n * dim;
     const uint16_t* codes = static_cast<const uint16_t*>(h_codes);
-    for (int i = 0; i < total; ++i) {
+    for (size_t i = 0; i < total; ++i) {
         float v = half_to_float(codes[i]);
         h_data[i] = v / scale_ + zero_point_;
     }
 }
 
 int LinearQuantizerFP16CPU::code_size_bytes(int n, int dim) const {
-    return n * dim * (int)sizeof(uint16_t);
+    return (int)((size_t)n * dim * sizeof(uint16_t));
+}
+
+void decode_fp16_block_to_fp32_host(const void* h_fp16, float* h_fp32, size_t n) {
+    const uint16_t* src = static_cast<const uint16_t*>(h_fp16);
+    for (size_t i = 0; i < n; ++i)
+        h_fp32[i] = half_to_float(src[i]);
 }
 
 } // namespace ivf

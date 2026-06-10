@@ -1,15 +1,58 @@
-# Makefile
+# 忽略所有不包含点号的文件和目录（除Makefile）
 
 
-#
+# 忽略编译产物
 *.o
 *.bc
 *.so
+*.a
 *.d
+*.json
+.nv
+.nv/
+.tmp
+.agents
+.codex
+.trae
+AGENT.md
 cuda/pch.h.pch
 
 
-# VSCode
+
+# 忽略测试目录中的大文件
+tests/unit/stats/output/
+unit_tests/test_stats/output/
+test_cuda/
+
+# 忽略VSCode配置文件
 .vscode
 
 build/*
+build_bishe/*
+build-docker/*
+tests/csv_results/*
+tests/benchmark_results/
+tests/build_logs/
+tests/run_logs/*
+tests/**/CMakeFiles/
+
+# Local profiler exports
+nsight_reports/
+
+*.pyc
+
+# Experiment raw artifacts
+*.npz
+*.log
+*.bin
+*.ibin
+
+# Bishe experiment intermediates. Keep curated CSVs in
+# bishe/01_experiments/processed/ and paper-ready figures in figures/.
+bishe/01_experiments/raw_results/
+bishe/01_experiments/end_to_end/
+ivfflat_search_*_metrics.csv
+# Generated update workload inputs and benchmark outputs
+# tests/results/update_workload/**
+# tests/results/ivfflat_update_workload/**
+# tests/results/ivfpq_update_workload/**

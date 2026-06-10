@@ -1,4 +1,9 @@
 #include "hierarchical.cuh"
+#include "clustering/kmeans/kmeans.cuh"
+#include "clustering/utils.cuh"
+#include "reorder/reorder.cuh"
+#include "hierarchical_parallel_l2.cuh"
+#include "l2norm/l2norm.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -10,16 +15,9 @@
 
 namespace {
 
-static inline void cublas_check(cublasStatus_t st, const char* msg) {
-    if (st != CUBLAS_STATUS_SUCCESS) {
-        fprintf(stderr, "cublas error %d at %s\n", (int)st, msg);
-        std::abort();
-    }
-}
-
 void free_result_buffers(
     float* reordered_data,
-    int* reordered_indices,
+    idx_t* reordered_indices,
     float* h_centroids,
     ClusterInfo* info
 ) {
@@ -35,31 +33,62 @@ void free_result_buffers(
     }
 }
 
-float compute_pairwise_distance_sq(const float* a, const float* b, int dim, DistanceType mode) {
-    if (mode == L2_DISTANCE) {
-        float d2 = 0.0f;
-        for (int j = 0; j < dim; ++j) {
-            float diff = a[j] - b[j];
-            d2 += diff * diff;
-        }
-        return d2;
-    } else {
-        // COSINE_DISTANCE: 1 - cos(a,b)
+/**
+ * 层次化二级分配 Kernel（L2 距离）
+ *
+ * 每个线程处理一个向量，根据其一级分配结果 d_assign_l1[i]，
+ * 只在对应的二级子中心范围 [sub_start, sub_start+sub_count) 内搜索最近邻。
+ *
+ * @param d_data        设备端数据块 [curB, dim]（当前 batch）
+ * @param d_centroids   全量二级中心 [final_k, dim]
+ * @param d_cnorm2      全量二级中心 L2 范数平方 [final_k]
+ * @param d_xnorm2      当前 batch 向量 L2 范数平方 [curB]
+ * @param d_assign_l1   当前 batch 向量的一级分配结果 [curB]（值域 [0, K1)）
+ * @param d_sub_start   一级簇 -> 二级中心起始索引 [K1]
+ * @param d_sub_count   一级簇 -> 二级中心数量 [K1]
+ * @param d_assign_out  输出：当前 batch 向量的最终二级分配结果 [curB]
+ * @param curB          当前 batch 大小
+ * @param dim           向量维度
+ */
+__global__ void kernel_hierarchical_assign_l2(
+    const float* __restrict__ d_data,       // [curB, dim]
+    const float* __restrict__ d_centroids,  // [final_k, dim]
+    const float* __restrict__ d_cnorm2,     // [final_k]
+    const float* __restrict__ d_xnorm2,     // [curB]
+    const idx_t*   __restrict__ d_assign_l1,  // [curB]
+    const int*   __restrict__ d_sub_start,  // [K1]
+    const int*   __restrict__ d_sub_count,  // [K1]
+    int*         __restrict__ d_assign_out, // [curB]
+    int curB, int dim
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= curB) return;
+
+    int l1 = d_assign_l1[i];
+    int sub_start = d_sub_start[l1];
+    int sub_count = d_sub_count[l1];
+
+    const float* xi = d_data + (size_t)i * dim;
+    float xi_norm2 = d_xnorm2[i];
+
+    float best_dist = 1e38f;
+    int   best_idx  = sub_start;
+
+    for (int j = 0; j < sub_count; ++j) {
+        int cj = sub_start + j;
+        const float* cj_ptr = d_centroids + (size_t)cj * dim;
         float dot = 0.0f;
-        float na = 0.0f;
-        float nb = 0.0f;
-        for (int j = 0; j < dim; ++j) {
-            dot += a[j] * b[j];
-            na += a[j] * a[j];
-            nb += b[j] * b[j];
+        for (int d = 0; d < dim; ++d) {
+            dot += xi[d] * cj_ptr[d];
         }
-        float denom = sqrtf(na * nb);
-        if (denom <= 1e-12f) {
-            return 1.0f;
+        // dist2 = ||x||^2 + ||c||^2 - 2*dot
+        float dist2 = xi_norm2 + d_cnorm2[cj] - 2.0f * dot;
+        if (dist2 < best_dist) {
+            best_dist = dist2;
+            best_idx  = cj;
         }
-        float cosine = dot / denom;
-        return 1.0f - cosine;
     }
+    d_assign_out[i] = best_idx;
 }
 
 } // namespace
@@ -99,37 +128,19 @@ void BalancedHierarchicalClustering::fit(const float* h_data, int n, int dim, co
         throw std::invalid_argument("BalancedHierarchicalClustering::fit invalid arguments");
     }
 
-    //
+    // --- 修改部分开始：由随机抽取改为直接截取前 n_train 个向量 ---
     int n_train = std::max(1, (int)std::round(alpha_ * (double)n));
     if (n_train > n) n_train = n;
 
-    std::vector<float> h_train_data;
-    const float* h_train_ptr;
-    std::vector<int> train_indices;
-    if (n_train < n) {
-        train_indices.resize(n);
-        std::iota(train_indices.begin(), train_indices.end(), 0);
-        std::mt19937 rng(cfg.seed);
-        std::shuffle(train_indices.begin(), train_indices.end(), rng);
-        train_indices.resize(n_train);
-
-        h_train_data.resize((size_t)n_train * dim);
-        for (int i = 0; i < n_train; ++i) {
-            const float* src = h_data + (size_t)train_indices[i] * dim;
-            float* dst = h_train_data.data() + (size_t)i * dim;
-            std::memcpy(dst, src, sizeof(float) * dim);
-        }
-
-        h_train_ptr = h_train_data.data();
-    } else {
-        h_train_ptr = h_data;
-    }
+    // 直接指向输入数据头部，无需分配额外内存或进行拷贝
+    const float* h_train_ptr = h_data;
+    // --- 修改部分结束 ---
 
     int M = cfg.n_clusters;
     int K1 = std::max(2, (int)std::ceil(std::sqrt((double)M)));
     int s = std::max(1, (int)std::ceil((double)n_train / M));
 
-    //
+    // 一级聚类
     KMeansCase cfg1;
     cfg1.n = n_train;
     cfg1.dim = dim;
@@ -138,28 +149,29 @@ void BalancedHierarchicalClustering::fit(const float* h_data, int n, int dim, co
     cfg1.minibatch_iters = cfg.max_iters * 4;
     cfg1.seed = cfg.seed;
     cfg1.dist = cfg.distance_mode;
-    cfg1.dtype = USE_FP32;
+    cfg1.precision = cfg.compute_precision;
+    cfg1.use_flash_assign = kmeans_uses_flash_assign(cfg.assign_operator);
 
     std::vector<float> h_centroids1((size_t)K1 * dim);
     init_centroids_by_sampling(cfg1, h_train_ptr, h_centroids1.data());
 
     float* d_centroids1 = nullptr;
-    int* d_assign1 = nullptr;
-    cudaMalloc(&d_centroids1, sizeof(float) * (size_t)K1 * dim);
-    cudaMalloc(&d_assign1, sizeof(int) * (size_t)n_train);
-    cudaMemcpy(d_centroids1, h_centroids1.data(), sizeof(float) * (size_t)K1 * dim, cudaMemcpyHostToDevice);
+        idx_t* d_assign1 = nullptr;
+        cudaMalloc(&d_centroids1, sizeof(float) * (size_t)K1 * dim);
+        cudaMalloc(&d_assign1, sizeof(idx_t) * (size_t)n_train);
+        cudaMemcpy(d_centroids1, h_centroids1.data(), sizeof(float) * (size_t)K1 * dim, cudaMemcpyHostToDevice);
 
-    float obj1 = 0.0f;
-    gpu_kmeans_lloyd(cfg1, h_train_ptr, d_assign1, d_centroids1, &obj1);
+        float obj1 = 0.0f;
+        gpu_kmeans_lloyd(cfg1, h_train_ptr, d_assign1, d_centroids1, &obj1);
 
-    std::vector<int> h_assign1(n_train);
-    cudaMemcpy(h_assign1.data(), d_assign1, sizeof(int) * (size_t)n_train, cudaMemcpyDeviceToHost);
+    std::vector<idx_t> h_assign1(n_train);
+    cudaMemcpy(h_assign1.data(), d_assign1, sizeof(idx_t) * (size_t)n_train, cudaMemcpyDeviceToHost);
     cudaMemcpy(h_centroids1.data(), d_centroids1, sizeof(float) * (size_t)K1 * dim, cudaMemcpyDeviceToHost);
 
     cudaFree(d_assign1);
     cudaFree(d_centroids1);
 
-    // n'_i
+    // 统计一级簇信息：n'_i 和每簇索引
     std::vector<int> n_prime(K1, 0);
     std::vector<std::vector<int>> cluster_index_in_train(K1);
     for (int i = 0; i < n_train; ++i) {
@@ -171,64 +183,44 @@ void BalancedHierarchicalClustering::fit(const float* h_data, int n, int dim, co
         cluster_index_in_train[cid].push_back(i);
     }
 
-    //  k_i
+    // 二级聚类：按文档中自适应 k_i
+    // 同时记录每个一级簇对应的二级中心在 final_centroids 中的起始索引和数量
     std::vector<float> final_centroids;
     final_centroids.reserve((size_t)M * dim * 2);
 
-    for (int cid = 0; cid < K1; ++cid) {
-        if (n_prime[cid] == 0) {
-            continue;
-        }
+    // level1_sub_start[cid] / level1_sub_count[cid]：一级簇 cid 对应的二级中心范围
+    std::vector<int> level1_sub_start(K1, -1);
+    std::vector<int> level1_sub_count(K1, 0);
 
-        const float* centroid_base = h_centroids1.data() + (size_t)cid * dim;
-        if (n_prime[cid] <= s) {
-            final_centroids.insert(final_centroids.end(), centroid_base, centroid_base + dim);
-            continue;
-        }
-
-        int k_i = (int)std::ceil((double)n_prime[cid] * M / (double)n_train);
-        k_i = std::max(1, k_i);
-        if (k_i <= 1) {
-            final_centroids.insert(final_centroids.end(), centroid_base, centroid_base + dim);
-            continue;
-        }
-
-        //  cid
-        std::vector<float> sub_data((size_t)n_prime[cid] * dim);
-        for (int idx = 0; idx < n_prime[cid]; ++idx) {
-            int ti = cluster_index_in_train[cid][idx];
-            std::memcpy(sub_data.data() + (size_t)idx * dim,
-                        h_train_ptr + (size_t)ti * dim,
-                        sizeof(float) * dim);
-        }
-
-        //  KMeans
-        KMeansCase cfg2;
-        cfg2.n = n_prime[cid];
-        cfg2.dim = dim;
-        cfg2.k = k_i;
-        cfg2.iters = cfg.max_iters;
-        cfg2.minibatch_iters = cfg.max_iters * 4;
-        cfg2.seed = cfg.seed + cid;
-        cfg2.dist = cfg.distance_mode;
-        cfg2.dtype = USE_FP32;
-
-        std::vector<float> h_centroids2((size_t)k_i * dim);
-        init_centroids_by_sampling(cfg2, sub_data.data(), h_centroids2.data());
-
-        float* d_centroids2 = nullptr;
-        int* d_assign2 = nullptr;
-        cudaMalloc(&d_centroids2, sizeof(float) * (size_t)k_i * dim);
-        cudaMalloc(&d_assign2, sizeof(int) * (size_t)cfg2.n);
-        cudaMemcpy(d_centroids2, h_centroids2.data(), sizeof(float) * (size_t)k_i * dim, cudaMemcpyHostToDevice);
-
-        gpu_kmeans_lloyd(cfg2, sub_data.data(), d_assign2, d_centroids2, nullptr);
-
-        cudaMemcpy(h_centroids2.data(), d_centroids2, sizeof(float) * (size_t)k_i * dim, cudaMemcpyDeviceToHost);
-        cudaFree(d_assign2);
-        cudaFree(d_centroids2);
-
-        final_centroids.insert(final_centroids.end(), h_centroids2.begin(), h_centroids2.end());
+    {
+        std::vector<int> l2_k_i;
+        std::vector<std::vector<float>> l2_flat;
+        auto balanced_k_i = [&](int cid) {
+            int k_i = (int)std::ceil((double)n_prime[cid] * M / (double)n_train);
+            return std::max(1, k_i);
+        };
+        insituann::hier_parallel_l2::run_scheduled_level2_kmeans(
+            K1,
+            dim,
+            s,
+            cfg,
+            n_prime,
+            cluster_index_in_train,
+            h_train_ptr,
+            balanced_k_i,
+            l2_k_i,
+            l2_flat);
+        insituann::hier_parallel_l2::merge_level2_into_final_centroids(
+            K1,
+            dim,
+            s,
+            n_prime,
+            l2_k_i,
+            l2_flat,
+            h_centroids1.data(),
+            final_centroids,
+            level1_sub_start,
+            level1_sub_count);
     }
 
     int final_k = (int)(final_centroids.size() / dim);
@@ -236,72 +228,161 @@ void BalancedHierarchicalClustering::fit(const float* h_data, int n, int dim, co
         throw std::runtime_error("BalancedHierarchicalClustering: no final clusters generated");
     }
 
-    //  n final_k
-    float* d_centroids_final = nullptr;
-    int* d_assign_global = nullptr;
-    float* d_cnorm2 = nullptr;
-    float* d_data_buffer = nullptr;
-    StreamEnv stream_env;
+    // ---------------------------------------------------------------
+    // 第三阶段：层次化两步走分配（替代原暴力全量 O(N*M) 匹配）
+    //
+    // 步骤 A：将全量数据分配给 K1 个一级中心，得到 d_assign_l1
+    //         搜索空间：K1（远小于 M）
+    // 步骤 B：每个向量只与其一级簇对应的二级子中心比较，得到最终分配
+    //         平均搜索空间：M/K1
+    // 总计：O(N*(K1 + M/K1))，远优于 O(N*M)
+    // ---------------------------------------------------------------
+
     cudaStream_t stream;
-    cublasHandle_t cublas_handle;
-
-    cudaMalloc(&d_centroids_final, sizeof(float) * (size_t)final_k * dim);
-    cudaMalloc(&d_assign_global, sizeof(int) * (size_t)n);
-    cudaMalloc(&d_cnorm2, sizeof(float) * (size_t)final_k);
-
-    cudaMemcpy(d_centroids_final, final_centroids.data(), sizeof(float) * (size_t)final_k * dim, cudaMemcpyHostToDevice);
-
-    int B = 1 << 15;
-    int Ktile = 4096;
-    stream_env.allocate(B, Ktile);
-    cudaMalloc(&d_data_buffer, sizeof(float) * (size_t)B * dim);
     cudaStreamCreate(&stream);
 
-    cublas_check(cublasCreate(&cublas_handle), "cublasCreate");
-    cublas_check(cublasSetMathMode(cublas_handle, CUBLAS_TF32_TENSOR_OP_MATH), "setMathMode");
+    // 上传一级中心和二级中心到 GPU
+    float* d_centroids1_gpu = nullptr;
+    float* d_centroids_final = nullptr;
+    float* d_cnorm2_l1 = nullptr;   // 一级中心范数 [K1]
+    float* d_cnorm2_final = nullptr; // 二级中心范数 [final_k]
+    idx_t*   d_assign_l1 = nullptr;   // 一级分配结果 [n]（全量，逐 batch 写入）
+    int*   d_assign_global = nullptr; // 最终二级分配结果 [n]
+    int*   d_sub_start_gpu = nullptr; // 一级簇 -> 二级起始 [K1]
+    int*   d_sub_count_gpu = nullptr; // 一级簇 -> 二级数量 [K1]
 
-    KMeansCase cfg3;
-    cfg3.n = n;
-    cfg3.dim = dim;
-    cfg3.k = final_k;
-    cfg3.iters = 1;
-    cfg3.minibatch_iters = 1;
-    cfg3.seed = cfg.seed;
-    cfg3.dist = cfg.distance_mode;
-    cfg3.dtype = USE_FP32;
+    cudaMalloc(&d_centroids1_gpu,  sizeof(float) * (size_t)K1 * dim);
+    cudaMalloc(&d_centroids_final, sizeof(float) * (size_t)final_k * dim);
+    cudaMalloc(&d_cnorm2_l1,       sizeof(float) * (size_t)K1);
+    cudaMalloc(&d_cnorm2_final,    sizeof(float) * (size_t)final_k);
+    cudaMalloc(&d_assign_l1,       sizeof(idx_t)   * (size_t)n);
+    cudaMalloc(&d_assign_global,   sizeof(int)   * (size_t)n);
+    cudaMalloc(&d_sub_start_gpu,   sizeof(int)   * (size_t)K1);
+    cudaMalloc(&d_sub_count_gpu,   sizeof(int)   * (size_t)K1);
 
-    perform_assignment_only(
-        cfg3,
-        h_data,
-        d_assign_global,
-        d_centroids_final,
-        d_cnorm2,
-        stream_env,
-        d_data_buffer,
-        stream,
-        cublas_handle,
-        B,
-        Ktile,
-        n,
-        dim,
-        final_k
-    );
+    cudaMemcpyAsync(d_centroids1_gpu,  h_centroids1.data(),      sizeof(float) * (size_t)K1 * dim,    cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_centroids_final, final_centroids.data(),   sizeof(float) * (size_t)final_k * dim, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_sub_start_gpu,   level1_sub_start.data(),  sizeof(int)   * (size_t)K1,           cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_sub_count_gpu,   level1_sub_count.data(),  sizeof(int)   * (size_t)K1,           cudaMemcpyHostToDevice, stream);
 
+    // 预计算中心范数
+    compute_l2_squared_gpu(d_centroids1_gpu,  d_cnorm2_l1,    K1,      dim, L2NORM_AUTO, stream);
+    compute_l2_squared_gpu(d_centroids_final, d_cnorm2_final, final_k, dim, L2NORM_AUTO, stream);
     cudaStreamSynchronize(stream);
+
+    // --- 步骤 A：一级分配（Block 滑动，复用 perform_assignment_only）---
+    {
+        int B = 1 << 15;
+        int Ktile = 4096;
+        StreamEnv env_l1;
+        env_l1.allocate(B, Ktile);
+        float* d_data_buf = nullptr;
+        cudaMalloc(&d_data_buf, sizeof(float) * (size_t)B * dim);
+
+        cublasHandle_t cublas_handle;
+        cublas_check(cublasCreate(&cublas_handle), "cublasCreate L1");
+        cublas_check(cublasSetMathMode(cublas_handle, CUBLAS_TF32_TENSOR_OP_MATH), "setMathMode L1");
+
+        KMeansCase cfg_l1;
+        cfg_l1.n    = n;
+        cfg_l1.dim  = dim;
+        cfg_l1.k    = K1;
+        cfg_l1.iters = 1;
+        cfg_l1.minibatch_iters = 1;
+        cfg_l1.seed = cfg.seed;
+        cfg_l1.dist = cfg.distance_mode;
+        cfg_l1.precision = cfg.compute_precision;
+        cfg_l1.use_flash_assign = kmeans_uses_flash_assign(cfg.assign_operator);
+
+        perform_assignment_only(
+            cfg_l1,
+            h_data,
+            d_assign_l1,
+            d_centroids1_gpu,
+            d_cnorm2_l1,
+            env_l1,
+            d_data_buf,
+            stream,
+            cublas_handle,
+            B, Ktile, n, dim, K1
+        );
+        cudaStreamSynchronize(stream);
+
+        env_l1.free();
+        cudaFree(d_data_buf);
+        cublasDestroy(cublas_handle);
+    }
+
+    // --- 步骤 B：二级精细分配（Block 滑动，调用层次化 kernel）---
+    {
+        int B = 1 << 15;
+        float* d_data_buf  = nullptr;
+        float* d_xnorm2_buf = nullptr;
+        idx_t*   d_assign_l1_buf = nullptr; // 当前 batch 的一级分配
+
+        cudaMalloc(&d_data_buf,      sizeof(float) * (size_t)B * dim);
+        cudaMalloc(&d_xnorm2_buf,    sizeof(float) * (size_t)B);
+        cudaMalloc(&d_assign_l1_buf, sizeof(idx_t)   * (size_t)B);
+
+        int threads = 256;
+        for (int base = 0; base < n; base += B) {
+            int curB = std::min(B, n - base);
+
+            // 上传当前 batch 数据
+            cudaMemcpyAsync(d_data_buf,
+                            h_data + (size_t)base * dim,
+                            sizeof(float) * (size_t)curB * dim,
+                            cudaMemcpyHostToDevice, stream);
+
+            // 上传当前 batch 的一级分配结果（已在步骤 A 中写入 d_assign_l1）
+            cudaMemcpyAsync(d_assign_l1_buf,
+                            d_assign_l1 + base,
+                            sizeof(idx_t) * (size_t)curB,
+                            cudaMemcpyDeviceToDevice, stream);
+
+            // 计算当前 batch 向量范数
+            {
+                compute_l2_squared_gpu(d_data_buf, d_xnorm2_buf, curB, dim, L2NORM_AUTO, stream);
+            }
+
+            // 层次化二级分配
+            {
+                int blk = (curB + threads - 1) / threads;
+                kernel_hierarchical_assign_l2<<<blk, threads, 0, stream>>>(
+                    d_data_buf,
+                    d_centroids_final,
+                    d_cnorm2_final,
+                    d_xnorm2_buf,
+                    d_assign_l1_buf,
+                    d_sub_start_gpu,
+                    d_sub_count_gpu,
+                    d_assign_global + base,
+                    curB, dim
+                );
+            }
+        }
+        cudaStreamSynchronize(stream);
+
+        cudaFree(d_data_buf);
+        cudaFree(d_xnorm2_buf);
+        cudaFree(d_assign_l1_buf);
+    }
 
     std::vector<int> h_assign_global(n);
     cudaMemcpy(h_assign_global.data(), d_assign_global, sizeof(int) * (size_t)n, cudaMemcpyDeviceToHost);
 
-    //  GPU
-    stream_env.free();
-    cudaFree(d_data_buffer);
+    // 清理 GPU 中间资源
     cudaStreamDestroy(stream);
-    cublasDestroy(cublas_handle);
+    cudaFree(d_centroids1_gpu);
     cudaFree(d_centroids_final);
+    cudaFree(d_cnorm2_l1);
+    cudaFree(d_cnorm2_final);
+    cudaFree(d_assign_l1);
     cudaFree(d_assign_global);
-    cudaFree(d_cnorm2);
+    cudaFree(d_sub_start_gpu);
+    cudaFree(d_sub_count_gpu);
 
-    //  cluster counts + offsets
+    // 计算 cluster counts + offsets
     std::vector<int> final_counts(final_k, 0);
     for (int i = 0; i < n; ++i) {
         int cid = h_assign_global[i];
@@ -311,37 +392,50 @@ void BalancedHierarchicalClustering::fit(const float* h_data, int n, int dim, co
         final_counts[cid]++;
     }
 
-    std::vector<long long> offsets(final_k, 0);
+    // 检查空聚类
+    {
+        int empty_count = 0;
+        for (int i = 0; i < final_k; ++i) {
+            if (final_counts[i] == 0) ++empty_count;
+        }
+        fprintf(stderr, "[HierarchicalClustering] final_k=%d, empty clusters=%d (%.2f%%)\n",
+                final_k, empty_count, 100.0f * empty_count / final_k);
+    }
+
+    std::vector<idx_t> offsets(final_k, 0);
     long long accum = 0;
     for (int i = 0; i < final_k; ++i) {
         offsets[i] = accum;
         accum += final_counts[i];
     }
 
-    //
+    // 重排数据与索引
     size_t data_size = (size_t)n * dim;
     h_reordered_data_ = (float*)std::malloc(data_size * sizeof(float));
-    h_reordered_indices_ = (int*)std::malloc((size_t)n * sizeof(int));
+    h_reordered_indices_ = (idx_t*)std::malloc((size_t)n * sizeof(idx_t));
     if (!h_reordered_data_ || !h_reordered_indices_) {
         free_result_buffers(h_reordered_data_, h_reordered_indices_, nullptr, nullptr);
         throw std::bad_alloc();
     }
 
-    std::vector<int> write_ptr(final_k);
-    for (int i = 0; i < final_k; ++i) {
-        write_ptr[i] = (int)offsets[i];
+    // 构建 permutation 数组：perm[dst_pos] = src_idx
+    std::vector<idx_t> perm(n);
+    {
+        std::vector<idx_t> write_ptr(final_k);
+        for (int i = 0; i < final_k; ++i) write_ptr[i] = offsets[i];
+        for (int i = 0; i < n; ++i) {
+            int cid = h_assign_global[i];
+            perm[write_ptr[cid]++] = i;
+        }
     }
 
-    for (int i = 0; i < n; ++i) {
-        int cid = h_assign_global[i];
-        int dst_pos = write_ptr[cid]++;
-        float* dst = h_reordered_data_ + (size_t)dst_pos * dim;
-        const float* src = h_data + (size_t)i * dim;
-        std::memcpy(dst, src, sizeof(float) * dim);
-        h_reordered_indices_[dst_pos] = i;
-    }
+    // 多线程 CPU 重排向量和索引
+    cpu_reorder_vectors_by_permutation(h_data, perm.data(), h_reordered_data_, n, dim);
 
-    //
+    // 原始索引就是 [0..n-1]，perm 本身即为 reordered_indices
+    std::memcpy(h_reordered_indices_, perm.data(), sizeof(idx_t) * (size_t)n);
+
+    // 结果输出
     h_centroids_ = (float*)std::malloc((size_t)final_k * dim * sizeof(float));
     if (!h_centroids_) {
         free_result_buffers(h_reordered_data_, h_reordered_indices_, nullptr, nullptr);
@@ -350,13 +444,13 @@ void BalancedHierarchicalClustering::fit(const float* h_data, int n, int dim, co
     std::memcpy(h_centroids_, final_centroids.data(), sizeof(float) * (size_t)final_k * dim);
 
     cluster_info_.k = final_k;
-    cluster_info_.offsets = (long long*)std::malloc((size_t)final_k * sizeof(long long));
+    cluster_info_.offsets = (idx_t*)std::malloc((size_t)final_k * sizeof(idx_t));
     cluster_info_.counts = (int*)std::malloc((size_t)final_k * sizeof(int));
     if (!cluster_info_.offsets || !cluster_info_.counts) {
         free_result_buffers(h_reordered_data_, h_reordered_indices_, h_centroids_, &cluster_info_);
         throw std::bad_alloc();
     }
-    std::memcpy(cluster_info_.offsets, offsets.data(), sizeof(long long) * (size_t)final_k);
+    std::memcpy(cluster_info_.offsets, offsets.data(), sizeof(idx_t) * (size_t)final_k);
     std::memcpy(cluster_info_.counts, final_counts.data(), sizeof(int) * (size_t)final_k);
 
     result_.centroids = h_centroids_;
@@ -367,10 +461,21 @@ void BalancedHierarchicalClustering::fit(const float* h_data, int n, int dim, co
     result_.cluster_info = &cluster_info_;
     result_.n_vectors = n;
     result_.dim = dim;
+    result_.reordered_data_owned = true;  // 层次聚类拥有数据所有权
 
     fitted_ = true;
 }
 
 ClusteringResult BalancedHierarchicalClustering::get_result() {
     return result_;
+}
+
+float* BalancedHierarchicalClustering::release_reordered_data() {
+    if (!fitted_ || !result_.reordered_data_owned) {
+        return nullptr;
+    }
+    float* ptr = h_reordered_data_;
+    h_reordered_data_ = nullptr;
+    result_.reordered_data = nullptr;
+    return ptr;
 }

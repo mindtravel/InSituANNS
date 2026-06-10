@@ -1,0 +1,22 @@
+services:
+  insituann-dev:
+    image: ${INSITUANN_DOCKER_IMAGE:-insituann:dev}
+    working_dir: /workspace/InSituANN
+    command: bash
+    stdin_open: true
+    tty: true
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      INSITUANN_CUDA_ROOT: /usr/local/cuda-12.6
+      HOME: /tmp/insituann-home
+    volumes:
+      - ..:/workspace/InSituANN
+      - ../build-docker:/workspace/InSituANN/build
+      - ${INSITUANN_DOCKER_DATA_ROOT:-/data}:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
